@@ -257,10 +257,13 @@ impl SelectionTree {
             return true;
         }
         if let NodeKind::Item(item) = node.kind {
-            if let Some(p) = self.candidates[item.0].target.path() {
-                if p.to_string_lossy().to_lowercase().contains(&needle) {
-                    return true;
-                }
+            if self.candidates[item.0]
+                .target
+                .sized_paths()
+                .iter()
+                .any(|p| p.to_string_lossy().to_lowercase().contains(&needle))
+            {
+                return true;
             }
         }
         node.children.iter().any(|c| self.matches(*c, filter))

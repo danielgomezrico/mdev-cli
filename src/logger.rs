@@ -121,11 +121,6 @@ impl Progress {
         self.0.set_message(msg);
     }
 
-    #[allow(dead_code)]
-    pub fn set_prefix(&self, prefix: String) {
-        self.0.set_prefix(prefix);
-    }
-
     pub fn set_position(&self, pos: u64) {
         self.0.set_position(pos);
     }
@@ -134,7 +129,6 @@ impl Progress {
         self.0.set_length(len);
     }
 
-    #[allow(dead_code)]
     pub fn inc(&self, delta: u64) {
         self.0.inc(delta);
     }

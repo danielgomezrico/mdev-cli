@@ -10,7 +10,7 @@ use colored::Colorize;
 use crate::app_detector::AppDetector;
 use crate::fs_size::{human_size, SizeMode};
 use crate::logger::{Logger, Progress};
-use crate::models::AppInfo;
+use crate::models::ProjectType;
 use crate::runner::Runner;
 use crate::tui;
 
@@ -42,7 +42,8 @@ pub struct PurgeArgs {
     pub yes: bool,
 
     /// Also pre-select the expensive-to-recreate tier (global package caches,
-    /// simulator data, archives, venvs, dirty worktrees)
+    /// whole emulators — Android AVDs and iOS simulators —, archives, venvs,
+    /// dirty worktrees)
     #[arg(long)]
     pub all: bool,
 
@@ -81,10 +82,10 @@ pub fn run(args: &PurgeArgs, runner: &(dyn Runner + Sync)) -> i32 {
     });
 
     // Phase 1: project discovery (sequential walk; slow on big trees).
-    let projects: Vec<(AppInfo, PathBuf)> = if needs_projects {
+    let projects: Vec<(ProjectType, PathBuf)> = if needs_projects {
         let spinner = logger.progress("Discovering projects…");
         let mut visited: usize = 0;
-        let found: Vec<(AppInfo, PathBuf)> = roots
+        let found: Vec<(ProjectType, PathBuf)> = roots
             .iter()
             .flat_map(|r| {
                 collect_projects(r, &mut |dir| {
@@ -281,7 +282,7 @@ fn scan_roots(paths: &[PathBuf]) -> Vec<PathBuf> {
 pub(crate) fn collect_projects(
     start_dir: &Path,
     on_visit: &mut dyn FnMut(&Path),
-) -> Vec<(AppInfo, PathBuf)> {
+) -> Vec<(ProjectType, PathBuf)> {
     let mut found = AppDetector::new().discover_projects_with(start_dir, on_visit);
     found.dedup_by(|a, b| a.1 == b.1);
     found
@@ -347,7 +348,7 @@ mod tests {
         assert_eq!(roots, vec![base.join("a"), base.join("ab")]);
     }
 
-    fn rel_paths(projects: &[(AppInfo, PathBuf)], base: &Path) -> Vec<String> {
+    fn rel_paths(projects: &[(ProjectType, PathBuf)], base: &Path) -> Vec<String> {
         projects
             .iter()
             .map(|(_, p)| {
@@ -378,7 +379,7 @@ mod tests {
         let got = collect_projects(&repo, &mut |_| {});
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, repo);
-        assert_eq!(got[0].0.project_type, ProjectType::Rust);
+        assert_eq!(got[0].0, ProjectType::Rust);
     }
 
     #[test]

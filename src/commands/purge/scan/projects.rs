@@ -20,7 +20,7 @@ impl Scanner for ProjectsScanner {
         for (info, root) in ctx.projects {
             let group = display_path(root, &ctx.home);
             ctx.note(format!("checking {group}"));
-            for (rel, tier) in project_targets(&info.project_type, root, ctx.runner) {
+            for (rel, tier) in project_targets(info, root, ctx.runner) {
                 let path = root.join(&rel);
                 if std::fs::symlink_metadata(&path).is_err() {
                     continue;
@@ -215,13 +215,13 @@ fn walk_py(root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 mod tests {
     use super::super::test_support::{ctx, FakeRunner};
     use super::*;
-    use crate::models::{AppInfo, NodePm};
+    use crate::models::NodePm;
     use crate::runner::RunResult;
     use std::fs;
     use tempfile::TempDir;
 
-    fn app(kind: ProjectType) -> AppInfo {
-        AppInfo::new(String::new(), kind, None, None)
+    fn app(kind: ProjectType) -> ProjectType {
+        kind
     }
 
     fn labels(cands: &[Candidate]) -> Vec<String> {

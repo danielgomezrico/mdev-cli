@@ -37,12 +37,10 @@ pub fn render(tree: &SelectionTree, width: usize) -> String {
 fn render_node(tree: &SelectionTree, id: NodeId, depth: usize, width: usize, out: &mut String) {
     let node = tree.node(id);
     let indent = "  ".repeat(depth);
-    let mut label = node.label.clone();
-    if let super::tree::NodeKind::Item(item) = node.kind {
-        if let Some(cmd) = tree.candidate(item).target.command_line() {
-            label = cmd;
-        }
-    }
+    let label = match node.kind {
+        super::tree::NodeKind::Item(item) => tree.candidate(item).display_label(),
+        _ => node.label.clone(),
+    };
     let left = format!("{}{} {}", indent, mark(tree.check(id)), label);
     let size = size_text(tree, id);
     let pad = width.saturating_sub(left.chars().count() + SIZE_COL).max(1);

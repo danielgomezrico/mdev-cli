@@ -15,12 +15,13 @@ pub enum Category {
     Logs,
     Xcode,
     Android,
+    Emulators,
     PackageCaches,
     Docker,
 }
 
 impl Category {
-    pub const ALL: [Category; 9] = [
+    pub const ALL: [Category; 10] = [
         Category::Projects,
         Category::Extras,
         Category::Worktrees,
@@ -28,6 +29,7 @@ impl Category {
         Category::Logs,
         Category::Xcode,
         Category::Android,
+        Category::Emulators,
         Category::PackageCaches,
         Category::Docker,
     ];
@@ -41,6 +43,7 @@ impl Category {
             Category::Logs => "Logs",
             Category::Xcode => "Xcode",
             Category::Android => "Android SDK",
+            Category::Emulators => "Emulators",
             Category::PackageCaches => "Package caches",
             Category::Docker => "Docker",
         }
@@ -83,6 +86,9 @@ impl Size {
 pub enum Target {
     /// A file or directory removed with `std::fs`.
     Path { path: PathBuf, kind: EntryKind },
+    /// Several files/directories removed together as one item (an AVD's
+    /// `.avd` dir and its `.ini`). Not used for nesting dedupe.
+    Paths(Vec<PathBuf>),
     /// A command that frees space; `freed` says how to measure it.
     Action {
         exe: String,
@@ -128,7 +134,29 @@ impl Target {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Target::Path { path, .. } => Some(path),
-            Target::Action { .. } => None,
+            Target::Paths(_) | Target::Action { .. } => None,
+        }
+    }
+
+    /// Every path mdev itself removes (`Path`, `Paths`). Each must pass the
+    /// safety check.
+    pub fn removed_paths(&self) -> Vec<&Path> {
+        match self {
+            Target::Path { path, .. } => vec![path.as_path()],
+            Target::Paths(paths) => paths.iter().map(PathBuf::as_path).collect(),
+            Target::Action { .. } => Vec::new(),
+        }
+    }
+
+    /// Every path whose size is what this target frees: removed paths, or
+    /// the paths an action affects.
+    pub fn sized_paths(&self) -> Vec<&Path> {
+        match self {
+            Target::Action {
+                freed: Freed::Paths(paths),
+                ..
+            } => paths.iter().map(PathBuf::as_path).collect(),
+            _ => self.removed_paths(),
         }
     }
 
@@ -136,7 +164,7 @@ impl Target {
     pub fn command_line(&self) -> Option<String> {
         match self {
             Target::Action { exe, args, .. } => Some(format!("$ {} {}", exe, args.join(" "))),
-            Target::Path { .. } => None,
+            Target::Path { .. } | Target::Paths(_) => None,
         }
     }
 }
@@ -177,8 +205,23 @@ impl Candidate {
         }
     }
 
+    /// Size this candidate even when `Global` (emulators: unchecked by
+    /// default, but their size is the point of listing them).
+    pub fn measured(mut self) -> Self {
+        self.size = Size::Unknown;
+        self
+    }
+
     pub fn default_selected(&self) -> bool {
         self.tier == Tier::Local
+    }
+
+    /// Label shown in the tree: actions also show their command.
+    pub fn display_label(&self) -> String {
+        match self.target.command_line() {
+            Some(cmd) => format!("{}  {}", self.label, cmd),
+            None => self.label.clone(),
+        }
     }
 }
 
@@ -274,6 +317,60 @@ mod tests {
     }
 
     #[test]
+    fn measured_global_candidates_are_sized() {
+        let c = Candidate::new(
+            Category::Emulators,
+            "g",
+            "x",
+            Target::dir(PathBuf::from("/a")),
+            Size::Unknown,
+            Tier::Global,
+        )
+        .measured();
+        assert_eq!(c.size, Size::Unknown);
+        assert!(!c.default_selected());
+    }
+
+    #[test]
+    fn paths_target_lists_every_path_and_never_dedupes() {
+        let t = Target::Paths(vec![PathBuf::from("/h/a.avd"), PathBuf::from("/h/a.ini")]);
+        assert_eq!(t.removed_paths().len(), 2);
+        assert_eq!(t.sized_paths().len(), 2);
+        assert!(t.path().is_none());
+        let lock = path_cand("/h/a.avd/x.lock");
+        let avd = Candidate::new(
+            Category::Emulators,
+            "g",
+            "a",
+            t,
+            Size::Unknown,
+            Tier::Global,
+        );
+        assert_eq!(dedupe_covered(vec![avd, lock]).len(), 2);
+    }
+
+    #[test]
+    fn action_sized_paths_are_its_affected_paths() {
+        let t = Target::action("x", &[], None, Freed::Paths(vec![PathBuf::from("/a")]));
+        assert_eq!(t.sized_paths(), vec![Path::new("/a")]);
+        assert!(t.removed_paths().is_empty());
+    }
+
+    #[test]
+    fn display_label_appends_command_for_actions() {
+        let c = Candidate::new(
+            Category::Emulators,
+            "g",
+            "iPhone 15",
+            Target::action("xcrun", &["simctl", "delete", "U"], None, Freed::Reported),
+            Size::Unknown,
+            Tier::Global,
+        );
+        assert_eq!(c.display_label(), "iPhone 15  $ xcrun simctl delete U");
+        assert_eq!(path_cand("/a").display_label(), "/a");
+    }
+
+    #[test]
     fn dedupe_is_not_quadratic() {
         let cands: Vec<Candidate> = (0..40_000)
             .map(|i| path_cand(&format!("/r/p{i}")))
@@ -316,7 +413,7 @@ mod tests {
     #[test]
     fn category_all_is_in_declaration_order() {
         assert_eq!(Category::ALL[0], Category::Projects);
-        assert_eq!(Category::ALL[8], Category::Docker);
-        assert_eq!(Category::ALL.len(), 9);
+        assert_eq!(Category::ALL[9], Category::Docker);
+        assert_eq!(Category::ALL.len(), 10);
     }
 }

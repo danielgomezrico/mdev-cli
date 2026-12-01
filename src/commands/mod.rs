@@ -1,11 +1,1 @@
-pub mod clear;
-pub mod device_op;
-pub mod device_outcome;
-pub mod doctor;
-pub mod emulator;
-pub mod kill;
 pub mod purge;
-pub mod reboot;
-pub mod simulator;
-pub mod tool_locator;
-pub mod uninstall;

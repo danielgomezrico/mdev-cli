@@ -7,15 +7,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::fs_size::{dir_size, SizeMode};
-use crate::models::AppInfo;
+use crate::models::ProjectType;
 use crate::parallel;
 use crate::runner::{Runner, Timed};
 
-use super::candidate::{dedupe_covered, Candidate, Category, Size, Target, Tier};
+use super::candidate::{dedupe_covered, Candidate, Category, Size, Tier};
 use super::safety::{assert_deletable, SafetyCtx};
 
 pub mod android_sdk;
 pub mod docker;
+pub mod emulators;
 pub mod extras;
 pub mod logs;
 pub mod package_caches;
@@ -53,7 +54,7 @@ pub enum ScanEvent {
 pub struct ScanContext<'a> {
     /// `mdev purge [PATH...]` — where project artifacts are looked for.
     pub roots: &'a [PathBuf],
-    pub projects: &'a [(AppInfo, PathBuf)],
+    pub projects: &'a [(ProjectType, PathBuf)],
     pub home: PathBuf,
     pub tmp_roots: Vec<PathBuf>,
     pub tmp_age: Duration,
@@ -95,6 +96,7 @@ pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
         Box::new(logs::LogsScanner),
         Box::new(xcode::XcodeScanner),
         Box::new(android_sdk::AndroidSdkScanner),
+        Box::new(emulators::EmulatorsScanner),
         Box::new(package_caches::PackageCachesScanner),
         Box::new(docker::DockerScanner),
     ]
@@ -124,8 +126,9 @@ pub fn run_all(
             .into_iter()
             .filter(|c| {
                 c.target
-                    .path()
-                    .is_none_or(|p| assert_deletable(p, &safety).is_ok())
+                    .removed_paths()
+                    .iter()
+                    .all(|p| assert_deletable(p, &safety).is_ok())
             })
             .collect();
         on_event(ScanEvent::Done(cat, found.len()));
@@ -134,22 +137,32 @@ pub fn run_all(
     let flat: Vec<Candidate> = per_scanner.into_iter().flatten().collect();
     let deduped = dedupe_covered(flat);
 
-    let total = deduped
-        .iter()
-        .filter(|c| c.size == Size::Unknown && matches!(c.target, Target::Path { .. }))
-        .count();
+    let total = deduped.iter().filter(|c| needs_sizing(c)).count();
     on_event(ScanEvent::Sized { done: 0, total });
     let done = AtomicUsize::new(0);
     parallel::map(deduped, |mut c| {
-        if c.size == Size::Unknown {
-            if let Target::Path { path, .. } = &c.target {
-                c.size = Size::Bytes(dir_size(path, ctx.size_mode));
-                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                on_event(ScanEvent::Sized { done: n, total });
-            }
+        if needs_sizing(&c) {
+            let bytes = existing(
+                c.target
+                    .sized_paths()
+                    .iter()
+                    .map(|p| p.to_path_buf())
+                    .collect(),
+            )
+            .iter()
+            .map(|p| dir_size(p, ctx.size_mode))
+            .sum();
+            c.size = Size::Bytes(bytes);
+            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+            on_event(ScanEvent::Sized { done: n, total });
         }
         c
     })
+}
+
+/// `Unknown` candidates with something on disk to measure.
+fn needs_sizing(c: &Candidate) -> bool {
+    c.size == Size::Unknown && !c.target.sized_paths().is_empty()
 }
 
 /// Shared skip set for FS walks: dependency/build/VCS trees that other
@@ -242,6 +255,8 @@ pub(crate) mod test_support {
     pub struct FakeRunner {
         pub tools: Vec<&'static str>,
         pub responses: Vec<(&'static str, RunResult)>,
+        /// Checked before `responses`: exe + a substring of any argument.
+        pub arg_responses: Vec<(&'static str, &'static str, RunResult)>,
         pub calls: Mutex<Vec<Vec<String>>>,
         /// Working directory of every `run` call, in call order.
         pub cwds: Mutex<Vec<Option<String>>>,
@@ -254,6 +269,7 @@ pub(crate) mod test_support {
             Self {
                 tools: tools.to_vec(),
                 responses: Vec::new(),
+                arg_responses: Vec::new(),
                 calls: Mutex::new(Vec::new()),
                 cwds: Mutex::new(Vec::new()),
                 timeouts: Mutex::new(Vec::new()),
@@ -262,6 +278,17 @@ pub(crate) mod test_support {
 
         pub fn respond(mut self, exe: &'static str, result: RunResult) -> Self {
             self.responses.push((exe, result));
+            self
+        }
+
+        /// Answer `exe` calls whose arguments contain `needle`.
+        pub fn respond_if(
+            mut self,
+            exe: &'static str,
+            needle: &'static str,
+            result: RunResult,
+        ) -> Self {
+            self.arg_responses.push((exe, needle, result));
             self
         }
 
@@ -276,6 +303,11 @@ pub(crate) mod test_support {
             call.extend(args.iter().map(|a| a.to_string()));
             self.calls.lock().unwrap().push(call);
             self.cwds.lock().unwrap().push(cwd.map(str::to_string));
+            if let Some((_, _, r)) = self.arg_responses.iter().find(|(exe, needle, _)| {
+                *exe == executable && args.iter().any(|a| a.contains(needle))
+            }) {
+                return r.clone();
+            }
             self.responses
                 .iter()
                 .find(|(exe, _)| *exe == executable)
@@ -299,20 +331,11 @@ pub(crate) mod test_support {
                 .contains(&executable)
                 .then(|| format!("/usr/bin/{executable}"))
         }
-
-        fn spawn_detached(
-            &self,
-            _executable: &str,
-            _args: &[&str],
-            _log_path: &Path,
-        ) -> Option<Box<dyn crate::runner::BackgroundProcess>> {
-            None
-        }
     }
 
     pub fn ctx<'a>(
         roots: &'a [PathBuf],
-        projects: &'a [(AppInfo, PathBuf)],
+        projects: &'a [(ProjectType, PathBuf)],
         home: &Path,
         tmp_roots: Vec<PathBuf>,
         runner: &'a (dyn Runner + Sync),
@@ -335,7 +358,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{ctx, FakeRunner};
     use super::*;
-    use crate::commands::purge::candidate::Freed;
+    use crate::commands::purge::candidate::{Freed, Target};
     use crate::fs_size::SizeMode;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -445,5 +468,75 @@ mod tests {
             .map(|c| c.label)
             .collect();
         assert_eq!(labels, vec![inside.display().to_string(), "act".into()]);
+    }
+
+    fn emulator(target: Target) -> Candidate {
+        Candidate::new(
+            Category::Emulators,
+            "g",
+            "emu",
+            target,
+            Size::Unknown,
+            Tier::Global,
+        )
+        .measured()
+    }
+
+    #[test]
+    fn run_all_sizes_measured_paths_and_freed_actions_and_keeps_nested_locks() {
+        let tmp = TempDir::new().unwrap();
+        let avd = tmp.path().join("a.avd");
+        std::fs::create_dir(&avd).unwrap();
+        std::fs::write(avd.join("img"), b"1234").unwrap();
+        std::fs::write(avd.join("x.lock"), b"").unwrap();
+        let ini = tmp.path().join("a.ini");
+        std::fs::write(&ini, b"12").unwrap();
+        let sim = tmp.path().join("SIM");
+        std::fs::create_dir(&sim).unwrap();
+        std::fs::write(sim.join("f"), b"123").unwrap();
+        let lock = Candidate::new(
+            Category::Android,
+            "g",
+            "lock",
+            Target::file(avd.join("x.lock")),
+            Size::Unknown,
+            Tier::Local,
+        );
+        let scanners: Vec<Box<dyn Scanner>> = vec![Box::new(Fixed(vec![
+            emulator(Target::Paths(vec![avd.clone(), ini.clone()])),
+            emulator(Target::action(
+                "xcrun",
+                &["simctl", "delete", "SIM"],
+                None,
+                Freed::Paths(vec![sim]),
+            )),
+            lock,
+        ]))];
+        let runner = FakeRunner::new(&[]);
+        let roots: Vec<PathBuf> = vec![];
+        let c = ctx(&roots, &[], tmp.path(), vec![], &runner);
+        let out = run_all(&scanners, &c, &|_| {});
+
+        assert_eq!(out.len(), 3, "lock inside the AVD survives: {out:?}");
+        assert_eq!(out[0].size, Size::Bytes(6));
+        assert_eq!(out[1].size, Size::Bytes(3));
+    }
+
+    #[test]
+    fn run_all_drops_paths_candidates_with_any_refused_path() {
+        let home = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let inside = home.path().join("a.ini");
+        let outside = elsewhere.path().join("a.avd");
+        std::fs::write(&inside, b"").unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let scanners: Vec<Box<dyn Scanner>> =
+            vec![Box::new(Fixed(vec![emulator(Target::Paths(vec![
+                outside, inside,
+            ]))]))];
+        let runner = FakeRunner::new(&[]);
+        let roots: Vec<PathBuf> = vec![];
+        let c = ctx(&roots, &[], home.path(), vec![], &runner);
+        assert!(run_all(&scanners, &c, &|_| {}).is_empty());
     }
 }

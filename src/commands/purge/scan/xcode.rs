@@ -1,10 +1,9 @@
-//! Xcode and iOS simulator leftovers. Only yields candidates when
-//! `~/Library/Developer` exists (macOS).
+//! Xcode leftovers; simulators themselves are in `emulators`. Only yields
+//! candidates when `~/Library/Developer` exists (macOS).
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use super::super::candidate::{display_path, Candidate, Category, Freed, Size, Target, Tier};
+use super::super::candidate::{display_path, Candidate, Category, Size, Target, Tier};
 use super::{child_dirs, existing, process_running, tier_unless_busy, ScanContext, Scanner};
 
 pub struct XcodeScanner;
@@ -88,8 +87,7 @@ impl Scanner for XcodeScanner {
                 .join("Caches")
                 .join("com.apple.dt.Xcode"),
         ];
-        let sim = dev.join("CoreSimulator");
-        misc.push(sim.join("Caches"));
+        misc.push(dev.join("CoreSimulator").join("Caches"));
         for p in existing(misc) {
             out.push(Candidate::new(
                 Category::Xcode,
@@ -101,7 +99,6 @@ impl Scanner for XcodeScanner {
             ));
         }
 
-        out.extend(simulators(ctx, &sim.join("Devices")));
         out
     }
 }
@@ -137,143 +134,13 @@ fn leading_version(name: &str) -> Option<Vec<u32>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SimDevice {
-    pub udid: String,
-    pub name: String,
-    pub runtime: String,
-    pub available: bool,
-    pub booted: bool,
-}
-
-/// Parse `xcrun simctl list devices -j`.
-pub fn parse_simctl(json: &str) -> Vec<SimDevice> {
-    let v: serde_json::Value = match serde_json::from_str(json) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let mut out = Vec::new();
-    if let Some(devices) = v.get("devices").and_then(|d| d.as_object()) {
-        for (runtime, list) in devices {
-            let runtime_label = runtime
-                .rsplit('.')
-                .next()
-                .unwrap_or(runtime)
-                .replace('-', ".");
-            for d in list.as_array().into_iter().flatten() {
-                let udid = d.get("udid").and_then(|u| u.as_str()).unwrap_or("");
-                if udid.is_empty() {
-                    continue;
-                }
-                out.push(SimDevice {
-                    udid: udid.to_string(),
-                    name: d
-                        .get("name")
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    runtime: runtime_label.clone(),
-                    available: d
-                        .get("isAvailable")
-                        .and_then(|a| a.as_bool())
-                        .unwrap_or(true),
-                    booted: d.get("state").and_then(|s| s.as_str()) == Some("Booted"),
-                });
-            }
-        }
-    }
-    out
-}
-
-fn simulators(ctx: &ScanContext, devices_dir: &Path) -> Vec<Candidate> {
-    let dirs = child_dirs(devices_dir);
-    if dirs.is_empty() {
-        return Vec::new();
-    }
-    let known: HashMap<String, SimDevice> = if ctx.runner.which("xcrun").is_some() {
-        ctx.note("xcrun simctl list devices");
-        let listed = ctx
-            .runner
-            .run("xcrun", &["simctl", "list", "devices", "-j"], None);
-        if listed.is_success() {
-            parse_simctl(&listed.stdout)
-                .into_iter()
-                .map(|d| (d.udid.clone(), d))
-                .collect()
-        } else {
-            HashMap::new()
-        }
-    } else {
-        HashMap::new()
-    };
-
-    let mut out = Vec::new();
-    let mut unavailable: Vec<PathBuf> = Vec::new();
-    for dir in dirs {
-        let udid = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let data = dir.join("data");
-        match known.get(&udid) {
-            Some(d) if d.booted => {}
-            Some(d) if !d.available => unavailable.push(dir),
-            Some(d) if data.is_dir() => {
-                out.push(sim_data(data, format!("{} ({})", d.name, d.runtime)))
-            }
-            Some(_) => {}
-            None if known.is_empty() => {
-                if data.is_dir() {
-                    out.push(sim_data(data, udid));
-                }
-            }
-            // Not known to simctl: `delete unavailable` would not touch it.
-            None => out.push(Candidate::new(
-                Category::Xcode,
-                "Simulators",
-                format!("{udid} (orphaned)"),
-                Target::dir(dir),
-                Size::Unknown,
-                Tier::Global,
-            )),
-        }
-    }
-    if !unavailable.is_empty() {
-        // Global: sims of a runtime that is merely unmounted show as unavailable.
-        out.push(Candidate::new(
-            Category::Xcode,
-            "Simulators",
-            format!("{} unavailable simulator(s)", unavailable.len()),
-            Target::action(
-                "xcrun",
-                &["simctl", "delete", "unavailable"],
-                None,
-                Freed::Paths(unavailable),
-            ),
-            Size::Skipped,
-            Tier::Global,
-        ));
-    }
-    out
-}
-
-fn sim_data(data: PathBuf, label: String) -> Candidate {
-    Candidate::new(
-        Category::Xcode,
-        "Simulator device data",
-        label,
-        Target::dir(data),
-        Size::Unknown,
-        Tier::Global,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{ctx, FakeRunner};
     use super::*;
     use crate::runner::RunResult;
     use std::fs;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     #[test]
@@ -293,20 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_simctl_reads_runtime_and_availability() {
-        let json = r#"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-17-2":[
-            {"udid":"AAA","name":"iPhone 15","isAvailable":true},
-            {"udid":"BBB","name":"Old","isAvailable":false}]}}"#;
-        let got = parse_simctl(json);
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].runtime, "iOS.17.2");
-        assert!(got[0].available);
-        assert!(!got[1].available);
-        assert!(parse_simctl("not json").is_empty());
-    }
-
-    #[test]
-    fn scanner_groups_derived_data_device_support_and_simulators() {
+    fn scanner_groups_derived_data_and_device_support_but_not_simulators() {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path();
         let xcode = home.join("Library/Developer/Xcode");
@@ -318,12 +172,7 @@ mod tests {
         }
         let devices = home.join("Library/Developer/CoreSimulator/Devices");
         fs::create_dir_all(devices.join("AAA/data")).unwrap();
-        fs::create_dir_all(devices.join("BBB/data")).unwrap();
-        fs::write(devices.join("BBB/data/blob"), vec![0u8; 100]).unwrap();
-        let json = r#"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-17-2":[
-            {"udid":"AAA","name":"iPhone 15","isAvailable":true},
-            {"udid":"BBB","name":"Old","isAvailable":false}]}}"#;
-        let runner = FakeRunner::new(&["xcrun"]).respond("xcrun", RunResult::success(json.into()));
+        let runner = FakeRunner::new(&[]);
         let roots: Vec<PathBuf> = vec![];
         let c = ctx(&roots, &[], home, vec![], &runner);
 
@@ -340,66 +189,11 @@ mod tests {
         assert_eq!(find("17.2 (21C62)").tier, Tier::Global);
         assert_eq!(find("16.4 (20E247)").tier, Tier::Global);
         assert_eq!(find("15.5 (19F70)").tier, Tier::Local);
-        assert_eq!(find("iPhone 15 (iOS.17.2)").tier, Tier::Global);
-        let unavailable = find("1 unavailable simulator(s)");
-        assert_eq!(unavailable.size, Size::Skipped, "Global is never sized");
-        assert!(matches!(unavailable.target, Target::Action { .. }));
-    }
-
-    fn sim_fixture(home: &Path) {
-        let devices = home.join("Library/Developer/CoreSimulator/Devices");
-        for udid in ["AAA", "BBB", "CCC", "DDD"] {
-            fs::create_dir_all(devices.join(udid).join("data")).unwrap();
-        }
-    }
-
-    const SIMS: &str = r#"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-17-2":[
-        {"udid":"AAA","name":"iPhone 15","isAvailable":true,"state":"Shutdown"},
-        {"udid":"BBB","name":"Old","isAvailable":false,"state":"Shutdown"},
-        {"udid":"DDD","name":"Live","isAvailable":true,"state":"Booted"}]}}"#;
-
-    #[test]
-    fn unavailable_sims_are_global_and_orphan_dirs_listed_on_their_own() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        sim_fixture(home);
-        let runner = FakeRunner::new(&["xcrun"]).respond("xcrun", RunResult::success(SIMS.into()));
-        let roots: Vec<PathBuf> = vec![];
-        let found = XcodeScanner.scan(&ctx(&roots, &[], home, vec![], &runner));
-
-        let action = found
-            .iter()
-            .find(|c| matches!(c.target, Target::Action { .. }))
-            .unwrap_or_else(|| panic!("{found:?}"));
-        assert_eq!(action.tier, Tier::Global);
-        let Target::Action {
-            freed: Freed::Paths(affects),
-            ..
-        } = &action.target
-        else {
-            unreachable!()
-        };
-        assert_eq!(affects.len(), 1);
-        assert!(affects[0].ends_with("BBB"));
-        let orphan = found
-            .iter()
-            .find(|c| c.target.path().is_some_and(|p| p.ends_with("CCC")))
-            .unwrap_or_else(|| panic!("{found:?}"));
-        assert_eq!(orphan.tier, Tier::Global);
-    }
-
-    #[test]
-    fn booted_simulator_data_is_not_offered() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        sim_fixture(home);
-        let runner = FakeRunner::new(&["xcrun"]).respond("xcrun", RunResult::success(SIMS.into()));
-        let roots: Vec<PathBuf> = vec![];
-        let found = XcodeScanner.scan(&ctx(&roots, &[], home, vec![], &runner));
-        assert!(found.iter().any(|c| c.label.starts_with("iPhone 15")));
         assert!(
-            !found.iter().any(|c| c.label.starts_with("Live")),
-            "{found:?}"
+            !found
+                .iter()
+                .any(|c| c.target.path().is_some_and(|p| p.starts_with(&devices))),
+            "simulators belong to `emulators`: {found:?}"
         );
     }
 

@@ -99,9 +99,7 @@ impl<'a> App<'a> {
         let mut tier_hint = "";
         if let NodeKind::Item(item) = node.kind {
             let cand = self.tree.candidate(item);
-            if let Some(cmd) = cand.target.command_line() {
-                label = cmd;
-            }
+            label = cand.display_label();
             if cand.tier == Tier::Global {
                 tier_hint = " ◆";
             }

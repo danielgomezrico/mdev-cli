@@ -13,33 +13,13 @@ where
     items.into_par_iter().map(f).collect()
 }
 
-/// Run `f` on every item in parallel, discarding results.
-#[allow(dead_code)]
-pub fn for_each<I, F>(items: Vec<I>, f: F)
-where
-    I: Send,
-    F: Fn(I) + Sync + Send,
-{
-    items.into_par_iter().for_each(f);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn map_preserves_order() {
         let got = map((0..100).collect(), |i| i * 2);
         assert_eq!(got, (0..100).map(|i| i * 2).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn for_each_visits_every_item() {
-        let n = AtomicUsize::new(0);
-        for_each((0..50).collect::<Vec<u32>>(), |_| {
-            n.fetch_add(1, Ordering::SeqCst);
-        });
-        assert_eq!(n.load(Ordering::SeqCst), 50);
     }
 }

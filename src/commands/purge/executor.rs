@@ -56,7 +56,7 @@ pub fn execute(
                 }
                 paths.push((*id, path.as_path(), *kind));
             }
-            Target::Action { .. } => actions.push(*id),
+            Target::Paths(_) | Target::Action { .. } => actions.push(*id),
         }
     }
 
@@ -72,7 +72,22 @@ pub fn execute(
     });
     outcomes.extend(path_outcomes);
 
+    // After the parallel phase, so path items nested inside (AVD lock
+    // files) are already gone.
     for id in actions {
+        if let Target::Paths(paths) = &tree.candidate(id).target {
+            let size = tree.candidate(id).size.bytes();
+            let result = if opts.dry_run {
+                Ok(())
+            } else {
+                remove_all(paths, &opts.safety)
+            };
+            outcomes.push(match result {
+                Ok(()) => done(id, size, None, on_done),
+                Err(e) => done(id, 0, Some(e), on_done),
+            });
+            continue;
+        }
         if let Target::Action {
             exe,
             args,
@@ -124,6 +139,25 @@ fn done(
     };
     on_done(&o);
     o
+}
+
+/// Safety-check every path first, then remove them in order; a path that is
+/// already gone counts as removed.
+fn remove_all(paths: &[PathBuf], safety: &SafetyCtx) -> Result<(), String> {
+    for p in paths {
+        if std::fs::symlink_metadata(p).is_err() {
+            continue;
+        }
+        assert_deletable(p, safety).map_err(|e| format!("refused: {e}"))?;
+    }
+    for p in paths {
+        match remove(p, EntryKind::Dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+    Ok(())
 }
 
 fn remove(path: &Path, kind: EntryKind) -> std::io::Result<()> {
@@ -541,5 +575,79 @@ mod tests {
             &|_| {},
         );
         assert!(out[0].error.is_some());
+    }
+
+    #[test]
+    fn paths_item_removes_every_path_after_nested_lock_items() {
+        let home = TempDir::new().unwrap();
+        let avd = home.path().join("a.avd");
+        fs::create_dir_all(&avd).unwrap();
+        fs::write(avd.join("x.lock"), b"").unwrap();
+        let ini = home.path().join("a.ini");
+        fs::write(&ini, b"").unwrap();
+        let lock = Candidate::new(
+            Category::Android,
+            "g",
+            "lock",
+            Target::file(avd.join("x.lock")),
+            Size::Bytes(0),
+            Tier::Local,
+        );
+        let mut emu = Candidate::new(
+            Category::Emulators,
+            "g",
+            "a",
+            Target::Paths(vec![avd.clone(), ini.clone()]),
+            Size::Unknown,
+            Tier::Global,
+        )
+        .measured();
+        emu.size = Size::Bytes(9); // as the scan's sizing pass would
+        let mut tree = SelectionTree::build(vec![lock, emu]);
+        tree.select_tier(Tier::Global, true);
+        let items = tree.selected_items();
+        assert_eq!(items.len(), 2);
+
+        let out = execute(
+            &tree,
+            &items,
+            &FakeRunner::new(&[]),
+            &opts(home.path()),
+            &|_| {},
+        );
+
+        assert!(out.iter().all(|o| o.error.is_none()), "{out:?}");
+        assert_eq!(out.iter().map(|o| o.bytes_freed).sum::<u64>(), 9);
+        assert!(!avd.exists() && !ini.exists());
+    }
+
+    #[test]
+    fn paths_item_refuses_all_when_one_path_is_unsafe() {
+        let home = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let inside = home.path().join("a.ini");
+        fs::write(&inside, b"").unwrap();
+        let emu = Candidate::new(
+            Category::Emulators,
+            "g",
+            "a",
+            Target::Paths(vec![inside.clone(), elsewhere.path().to_path_buf()]),
+            Size::Bytes(1),
+            Tier::Local,
+        );
+        let tree = SelectionTree::build(vec![emu]);
+        let out = execute(
+            &tree,
+            &tree.selected_items(),
+            &FakeRunner::new(&[]),
+            &opts(home.path()),
+            &|_| {},
+        );
+        assert!(out[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("refused")));
+        assert!(inside.exists(), "nothing removed when any path is refused");
+        assert!(elsewhere.path().exists());
     }
 }

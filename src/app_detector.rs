@@ -1,15 +1,9 @@
-#![allow(dead_code)]
-
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
-use regex::Regex;
+use crate::models::{NodePm, ProjectType, PyFw};
 
-use crate::models::{AppInfo, NodePm, ProjectType, PyFw};
-
-const MAX_LEVELS: usize = 10;
 /// Maximum directory depth descended when recursively discovering projects
 /// under a starting directory (e.g. a workspace folder holding many repos at
 /// `~/projects/<group>/<repo>`).
@@ -19,55 +13,6 @@ const MAX_DISCOVERY_DEPTH: usize = 6;
 /// and `requirements.txt` while bounding cost.
 const SCAN_BYTES: usize = 64 * 1024;
 
-// Kotlin DSL: applicationId = "com.example.app" (kept for narrow/legacy matching)
-fn kotlin_dsl_pattern() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"applicationId\s*=\s*"([^"]+)""#).unwrap())
-}
-
-// Groovy DSL: applicationId 'com.example.app' (narrow single-quote; broad literal below handles more)
-fn groovy_dsl_pattern() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"applicationId\s+'([^']+)'").unwrap())
-}
-
-// AndroidManifest.xml: package="com.example.app"
-fn manifest_package_pattern() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"package="([^"]+)""#).unwrap())
-}
-
-// project.pbxproj: PRODUCT_BUNDLE_IDENTIFIER = com.example.app;
-fn bundle_id_pattern() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"PRODUCT_BUNDLE_IDENTIFIER\s*=\s*([^;]+);").unwrap())
-}
-
-// Indirect Kotlin DSL: applicationId = APPLICATION_ID  (unquoted identifier,
-// typically a constant defined in a convention plugin).
-fn application_id_ref_pattern() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"applicationId\s*=\s*([A-Za-z_][A-Za-z0-9_]*)").unwrap())
-}
-
-// AGP namespace literal: namespace = "com.example.app"  (Kotlin or Groovy).
-fn namespace_pattern() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"namespace\s*=?\s*["']([^"']+)["']"#).unwrap())
-}
-
-// Broad literal matcher for applicationId across DSLs and styles.
-// Covers:
-// - Groovy bare: applicationId "com..." or applicationId 'com...'
-// - assignment:   applicationId = "com..." (KTS/Groovy)
-// - setter:       applicationId.set("com...") (common in KTS)
-fn application_id_literal_pattern() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"applicationId\s*(?:=|\.set\s*\(|\s)\s*["']([^"']+)["']"#).unwrap()
-    })
-}
-
 pub struct AppDetector;
 
 impl AppDetector {
@@ -75,71 +20,17 @@ impl AppDetector {
         Self
     }
 
-    pub fn detect(&self, start_dir: &Path) -> AppInfo {
-        let (info, _) = self.detect_with_root(start_dir);
-        info
-    }
-
-    pub fn detect_with_root(&self, start_dir: &Path) -> (AppInfo, Option<PathBuf>) {
-        // Walk up to MAX_LEVELS, asking classify_dir for each candidate
-        // directory. First non-Unknown match wins (deepest-first walk
-        // preserves the previous Flutter/Android/iOS behaviour and
-        // gives nested projects priority over their parents).
-        let mut current = start_dir.to_path_buf();
-        for _ in 0..MAX_LEVELS {
-            let pt = classify_dir(&current);
-            if pt != ProjectType::Unknown {
-                let info = build_app_info(&current, &pt);
-                return (info, Some(current));
-            }
-            // Special case for "we are inside android/" pointing at a
-            // pure-Android project root one level up.
-            if (current.join("build.gradle.kts").exists() || current.join("build.gradle").exists())
-                && !current.join("app").join("build.gradle.kts").exists()
-                && !current.join("app").join("build.gradle").exists()
-            {
-                if let Some(parent) = current.parent() {
-                    let parent = parent.to_path_buf();
-                    let pt = classify_dir(&parent);
-                    if pt != ProjectType::Unknown {
-                        let info = build_app_info(&parent, &pt);
-                        return (info, Some(parent));
-                    }
-                }
-            }
-            let parent = match current.parent() {
-                Some(p) if p != current => p.to_path_buf(),
-                _ => break,
-            };
-            current = parent;
-        }
-
-        (
-            AppInfo::new(String::new(), ProjectType::Unknown, None, None),
-            None,
-        )
-    }
-
-    /// Recursively discover every project rooted at or below `start_dir`.
-    ///
-    /// Where [`Self::detect_with_root`] walks *up* to find the single project
-    /// that owns `start_dir`, this walks *down*: it classifies `start_dir` and
-    /// each descendant, records the first project root found on every branch,
-    /// and stops descending once a project is found (its internals belong to
-    /// that project). Bounded by [`MAX_DISCOVERY_DEPTH`]; skips
-    /// dependency/build/VCS directories. Results are sorted by path.
-    pub fn discover_projects(&self, start_dir: &Path) -> Vec<(AppInfo, PathBuf)> {
-        self.discover_projects_with(start_dir, &mut |_| {})
-    }
-
-    /// [`Self::discover_projects`] reporting every directory visited, so
-    /// callers can show progress on big trees.
+    /// Recursively discover every project rooted at or below `start_dir`:
+    /// records the first project root found on every branch and stops
+    /// descending there. Bounded by [`MAX_DISCOVERY_DEPTH`]; skips
+    /// dependency/build/VCS directories. Sorted by path. `on_visit` sees every
+    /// directory walked, so callers can show progress on big trees.
     pub fn discover_projects_with(
         &self,
         start_dir: &Path,
         on_visit: &mut dyn FnMut(&Path),
-    ) -> Vec<(AppInfo, PathBuf)> {
-        let mut found: Vec<(AppInfo, PathBuf)> = Vec::new();
+    ) -> Vec<(ProjectType, PathBuf)> {
+        let mut found: Vec<(ProjectType, PathBuf)> = Vec::new();
         discover_recursive(start_dir, 0, &mut found, true, on_visit);
         found.sort_by(|a, b| a.1.cmp(&b.1));
         found
@@ -210,7 +101,7 @@ fn is_flutter_platform_subdir(parent_pt: &ProjectType, child_name: &str) -> bool
 fn discover_recursive(
     dir: &Path,
     depth: usize,
-    out: &mut Vec<(AppInfo, PathBuf)>,
+    out: &mut Vec<(ProjectType, PathBuf)>,
     is_scan_root: bool,
     on_visit: &mut dyn FnMut(&Path),
 ) {
@@ -224,7 +115,7 @@ fn discover_recursive(
     }
 
     if is_project {
-        out.push((build_app_info(dir, &pt), dir.to_path_buf()));
+        out.push((pt.clone(), dir.to_path_buf()));
         return;
     }
 
@@ -234,21 +125,21 @@ fn discover_recursive(
 fn discover_children(
     dir: &Path,
     depth: usize,
-    out: &mut Vec<(AppInfo, PathBuf)>,
+    out: &mut Vec<(ProjectType, PathBuf)>,
     parent_pt: &ProjectType,
     is_scan_root: bool,
     on_visit: &mut dyn FnMut(&Path),
 ) {
     if depth >= MAX_DISCOVERY_DEPTH {
         if is_scan_root && *parent_pt != ProjectType::Unknown {
-            out.push((build_app_info(dir, parent_pt), dir.to_path_buf()));
+            out.push((parent_pt.clone(), dir.to_path_buf()));
         }
         return;
     }
 
     let Ok(entries) = fs::read_dir(dir) else {
         if is_scan_root && *parent_pt != ProjectType::Unknown {
-            out.push((build_app_info(dir, parent_pt), dir.to_path_buf()));
+            out.push((parent_pt.clone(), dir.to_path_buf()));
         }
         return;
     };
@@ -276,25 +167,7 @@ fn discover_children(
 
     let repo_root = dir.join(".git").exists();
     if is_scan_root && (!child_found || repo_root) && *parent_pt != ProjectType::Unknown {
-        out.push((build_app_info(dir, parent_pt), dir.to_path_buf()));
-    }
-}
-
-/// Build an `AppInfo` for a detected project root + type. Carries the
-/// flutter name + android/ios identifiers for the legacy variants;
-/// other variants get an empty/None payload.
-fn build_app_info(root: &Path, pt: &ProjectType) -> AppInfo {
-    match pt {
-        ProjectType::Flutter => detect_flutter_project(root),
-        ProjectType::Android => {
-            let android_id = detect_android_id(root);
-            AppInfo::new(String::new(), ProjectType::Android, android_id, None)
-        }
-        ProjectType::Ios => {
-            let bundle_id = detect_ios_bundle_id(root);
-            AppInfo::new(String::new(), ProjectType::Ios, None, bundle_id)
-        }
-        other => AppInfo::new(String::new(), other.clone(), None, None),
+        out.push((parent_pt.clone(), dir.to_path_buf()));
     }
 }
 
@@ -425,387 +298,10 @@ impl Default for AppDetector {
     }
 }
 
-fn detect_flutter_project(root: &Path) -> AppInfo {
-    let flutter_name = read_flutter_name(root).unwrap_or_default();
-    let android_id = detect_android_id_in_flutter_project(root);
-    let bundle_id = detect_ios_bundle_id(root);
-    AppInfo::new(flutter_name, ProjectType::Flutter, android_id, bundle_id)
-}
-
-fn read_flutter_name(root: &Path) -> Option<String> {
-    let content = fs::read_to_string(root.join("pubspec.yaml")).ok()?;
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&content).ok()?;
-    yaml.get("name")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-}
-
-fn detect_android_id_in_flutter_project(root: &Path) -> Option<String> {
-    // 1. Kotlin DSL: android/app/build.gradle.kts
-    let kts_path = root.join("android").join("app").join("build.gradle.kts");
-    if kts_path.exists() {
-        if let Some(id) = extract_application_id_from_gradle(&kts_path, true) {
-            return Some(id);
-        }
-    }
-    // 2. Groovy DSL: android/app/build.gradle
-    let groovy_path = root.join("android").join("app").join("build.gradle");
-    if groovy_path.exists() {
-        if let Some(id) = extract_application_id_from_gradle(&groovy_path, false) {
-            return Some(id);
-        }
-    }
-    // 3. AndroidManifest.xml
-    let manifest_path = root
-        .join("android")
-        .join("app")
-        .join("src")
-        .join("main")
-        .join("AndroidManifest.xml");
-    if manifest_path.exists() {
-        if let Some(id) = extract_package_from_manifest(&manifest_path) {
-            return Some(id);
-        }
-    }
-    // 4. Indirect: convention plugins / const refs / namespace.
-    detect_android_id_fallback(
-        &[
-            root.join("android").to_path_buf(),
-            root.join("android").join("app"),
-            root.join("android").join("build-logic"),
-        ],
-        &manifest_path,
-    )
-}
-
-fn detect_android_id(android_root: &Path) -> Option<String> {
-    // 1. app/build.gradle.kts
-    let kts_path = android_root.join("app").join("build.gradle.kts");
-    if kts_path.exists() {
-        if let Some(id) = extract_application_id_from_gradle(&kts_path, true) {
-            return Some(id);
-        }
-    }
-    // 2. app/build.gradle
-    let groovy_path = android_root.join("app").join("build.gradle");
-    if groovy_path.exists() {
-        if let Some(id) = extract_application_id_from_gradle(&groovy_path, false) {
-            return Some(id);
-        }
-    }
-    // 3. Indirect: convention plugins / const refs / namespace / manifest.
-    detect_android_id_fallback(
-        &[
-            android_root.to_path_buf(),
-            android_root.join("app"),
-            android_root.join("build-logic"),
-        ],
-        &android_root
-            .join("app")
-            .join("src")
-            .join("main")
-            .join("AndroidManifest.xml"),
-    )
-}
-
-/// Resolve an Android application id when no literal `applicationId = "..."`
-/// exists in `app/build.gradle{,.kts}` — e.g. projects that set it from a
-/// convention plugin via a Kotlin constant (`applicationId = APPLICATION_ID`)
-/// or only declare an AGP `namespace`. `scan_roots` are directory trees to
-/// search for gradle/kotlin sources; `manifest` is the last-resort
-/// `AndroidManifest.xml` carrying a legacy `package="..."`.
-fn detect_android_id_fallback(scan_roots: &[PathBuf], manifest: &Path) -> Option<String> {
-    let mut files = Vec::new();
-    for root in scan_roots {
-        collect_gradle_kotlin_files(root, 0, &mut files);
-    }
-
-    // 1. A literal applicationId anywhere (commonly inside a convention plugin).
-    for f in &files {
-        if let Ok(c) = fs::read_to_string(f) {
-            if let Some(id) = captured(application_id_literal_pattern(), &c) {
-                return Some(id);
-            }
-            // legacy specific
-            if let Some(id) =
-                captured(kotlin_dsl_pattern(), &c).or_else(|| captured(groovy_dsl_pattern(), &c))
-            {
-                return Some(id);
-            }
-        }
-    }
-    // 2. `applicationId = IDENT` resolved against a `val IDENT = "..."` constant.
-    for f in &files {
-        if let Ok(c) = fs::read_to_string(f) {
-            if let Some(ident) = captured(application_id_ref_pattern(), &c) {
-                if let Some(id) = resolve_kotlin_string_const(&files, &ident) {
-                    return Some(id);
-                }
-            }
-        }
-    }
-    // 3. AGP `namespace = "..."` literal (defaults to the application id).
-    for f in &files {
-        if let Ok(c) = fs::read_to_string(f) {
-            if let Some(ns) = captured(namespace_pattern(), &c) {
-                return Some(ns);
-            }
-        }
-    }
-    // 4. Legacy AndroidManifest.xml `package="..."`.
-    if manifest.exists() {
-        return extract_package_from_manifest(manifest);
-    }
-    None
-}
-
-/// Recursively collect `*.gradle`, `*.gradle.kts`, and `*.kt` files under
-/// `dir`, skipping `build` output directories. Bounded by `MAX_LEVELS` depth.
-fn collect_gradle_kotlin_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > MAX_LEVELS {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if path.file_name().and_then(|n| n.to_str()) == Some("build") {
-                continue;
-            }
-            collect_gradle_kotlin_files(&path, depth + 1, out);
-        } else {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.ends_with(".gradle.kts") || name.ends_with(".gradle") || name.ends_with(".kt") {
-                out.push(path);
-            }
-        }
-    }
-}
-
-/// Find a Kotlin `(const) val IDENT = "..."` string constant across `files`.
-fn resolve_kotlin_string_const(files: &[PathBuf], ident: &str) -> Option<String> {
-    let re = Regex::new(&format!(
-        r#"\bval\s+{}\s*(?::\s*String\s*)?=\s*"([^"]+)""#,
-        regex::escape(ident)
-    ))
-    .ok()?;
-    for f in files {
-        if let Ok(c) = fs::read_to_string(f) {
-            if let Some(id) = captured(&re, &c) {
-                return Some(id);
-            }
-        }
-    }
-    None
-}
-
-/// First capture group of `re` in `text`, as an owned String.
-fn captured(re: &Regex, text: &str) -> Option<String> {
-    re.captures(text)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-}
-
-/// Base application id plus each `applicationIdSuffix` flavor. A `dev` flavor
-/// installs as `<base>.dev`; uninstalling only the base id reports success
-/// while that package stays on the device.
-pub fn android_package_ids(root: &Path) -> Vec<String> {
-    let Some(base) = detect_android_id_in_flutter_project(root).or_else(|| detect_android_id(root))
-    else {
-        return Vec::new();
-    };
-    let mut ids = vec![base.clone()];
-    for suffix in application_id_suffixes(root) {
-        let flavored = format!("{base}{suffix}");
-        if !ids.contains(&flavored) {
-            ids.push(flavored);
-        }
-    }
-    ids
-}
-
-fn application_id_suffixes(root: &Path) -> Vec<String> {
-    let mut files = Vec::new();
-    for dir in [
-        root.join("android").join("app"),
-        root.join("app"),
-        root.join("android"),
-        root.to_path_buf(),
-    ] {
-        collect_gradle_kotlin_files(&dir, 0, &mut files);
-    }
-    let mut suffixes = Vec::new();
-    for file in files {
-        let Ok(content) = fs::read_to_string(&file) else {
-            continue;
-        };
-        for caps in application_id_suffix_pattern().captures_iter(&content) {
-            let Some(suffix) = caps.get(1).map(|m| m.as_str().to_string()) else {
-                continue;
-            };
-            if !suffixes.contains(&suffix) {
-                suffixes.push(suffix);
-            }
-        }
-    }
-    suffixes
-}
-
-fn application_id_suffix_pattern() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"applicationIdSuffix\s*=?\s*["']([^"']+)["']"#).unwrap())
-}
-
-fn extract_application_id_from_gradle(path: &Path, _is_kts: bool) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    // Prefer broad literal (covers bare Groovy double/single, =, and .set across both DSLs)
-    if let Some(id) = captured(application_id_literal_pattern(), &content) {
-        return Some(id);
-    }
-    // Legacy specific fallbacks (kept for safety / old narrow cases)
-    if let Some(id) = kotlin_dsl_pattern()
-        .captures(&content)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-    {
-        return Some(id);
-    }
-    groovy_dsl_pattern()
-        .captures(&content)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-}
-
-fn extract_package_from_manifest(path: &Path) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    manifest_package_pattern()
-        .captures(&content)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-}
-
-fn detect_ios_bundle_id(root: &Path) -> Option<String> {
-    // Try ios/Runner.xcodeproj/project.pbxproj first
-    let preferred = root
-        .join("ios")
-        .join("Runner.xcodeproj")
-        .join("project.pbxproj");
-    if preferred.exists() {
-        if let Ok(content) = fs::read_to_string(&preferred) {
-            return parse_bundle_id_from_pbxproj(&content);
-        }
-    }
-
-    // Fall back to any *.xcodeproj in root
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(ext) = path.extension() {
-                    if ext == "xcodeproj" {
-                        let pbxproj = path.join("project.pbxproj");
-                        if pbxproj.exists() {
-                            if let Ok(content) = fs::read_to_string(&pbxproj) {
-                                return parse_bundle_id_from_pbxproj(&content);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn parse_bundle_id_from_pbxproj(content: &str) -> Option<String> {
-    // A Flutter Runner.xcodeproj lists RunnerTests before the app target, and
-    // both have a Release configuration. The first Release id is the test
-    // bundle. Skip those, plus widget/extension suffixes, and keep the app id.
-    let mut ids: Vec<String> = Vec::new();
-    for line in content.lines() {
-        let Some(caps) = bundle_id_pattern().captures(line) else {
-            continue;
-        };
-        let Some(m) = caps.get(1) else {
-            continue;
-        };
-        let value = m.as_str().trim().trim_matches('"').to_string();
-        if value.starts_with("$(") || ids.contains(&value) {
-            continue;
-        }
-        ids.push(value);
-    }
-    ids.iter()
-        .find(|id| !is_companion_bundle_id(id))
-        .cloned()
-        .or_else(|| ids.into_iter().next())
-}
-
-fn is_companion_bundle_id(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    lower.rsplit('.').next().is_some_and(|suffix| {
-        matches!(
-            suffix,
-            "runnertests"
-                | "tests"
-                | "uitests"
-                | "widget"
-                | "widgetsextension"
-                | "shareextension"
-                | "notificationextension"
-                | "intents"
-                | "watchkitapp"
-                | "watchkitextension"
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn android_package_ids_include_flavor_suffix() {
-        let tmp = TempDir::new().unwrap();
-        seed(
-            &tmp,
-            &[Marker::file_with(
-                "android/app/build.gradle",
-                "android {\n    namespace \"com.telepatia.scribe\"\n    defaultConfig {\n        applicationId \"com.telepatia.scribe\"\n    }\n    productFlavors {\n        dev {\n            applicationIdSuffix \".dev\"\n        }\n    }\n}\n",
-            )],
-        );
-        assert_eq!(
-            android_package_ids(tmp.path()),
-            vec![
-                "com.telepatia.scribe".to_string(),
-                "com.telepatia.scribe.dev".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn flutter_bundle_id_skips_runner_tests_listed_first() {
-        let tmp = TempDir::new().unwrap();
-        seed(
-            &tmp,
-            &[
-                Marker::file_with("pubspec.yaml", "name: inkto\n"),
-                Marker::file_with(
-                    "android/app/build.gradle.kts",
-                    "android {\n    namespace = \"app.inkto\"\n    defaultConfig {\n        applicationId = \"app.inkto.mobile\"\n    }\n}\n",
-                ),
-                Marker::file_with(
-                    "ios/Runner.xcodeproj/project.pbxproj",
-                    "PRODUCT_BUNDLE_IDENTIFIER = app.inkto.mobile.RunnerTests;\nname = Release;\nPRODUCT_BUNDLE_IDENTIFIER = app.inkto.mobile;\nname = Release;\n",
-                ),
-            ],
-        );
-        let info = AppDetector::new().detect(tmp.path());
-        assert_eq!(info.android_package_id.as_deref(), Some("app.inkto.mobile"));
-        assert_eq!(info.ios_bundle_id.as_deref(), Some("app.inkto.mobile"));
-    }
     use std::fs;
     use tempfile::TempDir;
 
@@ -1021,120 +517,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn android_id_literal_in_app_gradle() {
-        let tmp = TempDir::new().unwrap();
-        seed(
-            &tmp,
-            &[Marker::file_with(
-                "app/build.gradle.kts",
-                "android {\n    defaultConfig {\n        applicationId = \"com.example.app\"\n    }\n}\n",
-            )],
-        );
-        assert_eq!(
-            detect_android_id(tmp.path()),
-            Some("com.example.app".to_string())
-        );
-    }
-
-    // applicationId set from a Kotlin constant in a convention plugin (the
-    // ha-android shape).
-    #[test]
-    fn android_id_via_convention_plugin_const() {
-        let tmp = TempDir::new().unwrap();
-        seed(
-            &tmp,
-            &[
-                Marker::file_with(
-                    "app/build.gradle.kts",
-                    "plugins { id(\"homeassistant.android.application\") }\n",
-                ),
-                Marker::file_with(
-                    "build-logic/convention/src/main/kotlin/AndroidApplicationConventionPlugin.kt",
-                    "private const val APPLICATION_ID = \"io.homeassistant.companion.android\"\n\
-                     class P { fun a() { namespace = APPLICATION_ID\n applicationId = APPLICATION_ID } }\n",
-                ),
-            ],
-        );
-        assert_eq!(
-            detect_android_id(tmp.path()),
-            Some("io.homeassistant.companion.android".to_string())
-        );
-    }
-
-    // Only an AGP namespace literal is present (no applicationId at all).
-    #[test]
-    fn android_id_via_namespace_literal() {
-        let tmp = TempDir::new().unwrap();
-        seed(
-            &tmp,
-            &[Marker::file_with(
-                "app/build.gradle.kts",
-                "android {\n    namespace = \"com.example.ns\"\n}\n",
-            )],
-        );
-        assert_eq!(
-            detect_android_id(tmp.path()),
-            Some("com.example.ns".to_string())
-        );
-    }
-
-    // Groovy DSL bare double-quotes (very common; previously only single-quote was supported)
-    #[test]
-    fn android_id_groovy_bare_double_quotes() {
-        let tmp = TempDir::new().unwrap();
-        seed(
-            &tmp,
-            &[Marker::file_with(
-                "app/build.gradle",
-                "android {\n    defaultConfig {\n        applicationId \"com.example.groovy\"\n    }\n}\n",
-            )],
-        );
-        assert_eq!(
-            detect_android_id(tmp.path()),
-            Some("com.example.groovy".to_string())
-        );
-    }
-
-    // Kotlin DSL applicationId.set("...") form (common in some AGP/convention setups)
-    #[test]
-    fn android_id_kts_set_call() {
-        let tmp = TempDir::new().unwrap();
-        seed(
-            &tmp,
-            &[Marker::file_with(
-                "app/build.gradle.kts",
-                "android {\n    defaultConfig {\n        applicationId.set(\"com.example.set\")\n    }\n}\n",
-            )],
-        );
-        assert_eq!(
-            detect_android_id(tmp.path()),
-            Some("com.example.set".to_string())
-        );
-    }
-
-    // Detect works when starting inside an android/ subdir that is the Gradle root
-    // (pure Android project layout where cwd == the dir containing app/)
-    #[test]
-    fn android_id_detect_from_android_subdir_as_gradle_root() {
-        let tmp = TempDir::new().unwrap();
-        seed(
-            &tmp,
-            &[Marker::file_with(
-                "android/app/build.gradle.kts",
-                "android {\n    defaultConfig {\n        applicationId = \"com.example.subdir\"\n    }\n}\n",
-            )],
-        );
-        let start = tmp.path().join("android");
-        let info = AppDetector::new().detect(&start);
-        assert_eq!(info.project_type, ProjectType::Android);
-        assert_eq!(
-            info.android_package_id,
-            Some("com.example.subdir".to_string())
-        );
-    }
-
-    fn roots(projects: &[(AppInfo, PathBuf)], base: &Path) -> Vec<String> {
+    fn roots(projects: &[(ProjectType, PathBuf)], base: &Path) -> Vec<String> {
         projects
             .iter()
             .map(|(_, p)| {
@@ -1148,10 +531,10 @@ mod tests {
 
     /// Pre-fix `discover_recursive`: classified the scan root and returned
     /// immediately without walking children — the source of the `$HOME` bug.
-    fn legacy_discover_recursive(dir: &Path, depth: usize, out: &mut Vec<(AppInfo, PathBuf)>) {
+    fn legacy_discover_recursive(dir: &Path, depth: usize, out: &mut Vec<(ProjectType, PathBuf)>) {
         let pt = classify_dir(dir);
         if pt != ProjectType::Unknown {
-            out.push((build_app_info(dir, &pt), dir.to_path_buf()));
+            out.push((pt.clone(), dir.to_path_buf()));
             return;
         }
         if depth >= MAX_DISCOVERY_DEPTH {
@@ -1173,8 +556,8 @@ mod tests {
         }
     }
 
-    fn legacy_discover_projects(start_dir: &Path) -> Vec<(AppInfo, PathBuf)> {
-        let mut found: Vec<(AppInfo, PathBuf)> = Vec::new();
+    fn legacy_discover_projects(start_dir: &Path) -> Vec<(ProjectType, PathBuf)> {
+        let mut found: Vec<(ProjectType, PathBuf)> = Vec::new();
         legacy_discover_recursive(start_dir, 0, &mut found);
         found.sort_by(|a, b| a.1.cmp(&b.1));
         found
@@ -1193,7 +576,7 @@ mod tests {
                 Marker::file("group-b/nested/repo3/pubspec.yaml"),
             ],
         );
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         assert_eq!(
             roots(&got, tmp.path()),
             vec![
@@ -1214,7 +597,7 @@ mod tests {
         seed(&outside, &[Marker::file("ext/Cargo.toml")]);
         seed(&tmp, &[Marker::file("real/go.mod")]);
         std::os::unix::fs::symlink(outside.path().join("ext"), tmp.path().join("link")).unwrap();
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         assert_eq!(roots(&got, tmp.path()), vec!["real".to_string()]);
     }
 
@@ -1230,9 +613,9 @@ mod tests {
                 Marker::file("app/android/app/build.gradle.kts"),
             ],
         );
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         assert_eq!(roots(&got, tmp.path()), vec!["app".to_string()]);
-        assert_eq!(got[0].0.project_type, ProjectType::Flutter);
+        assert_eq!(got[0].0, ProjectType::Flutter);
     }
 
     /// Exact reproduction of the reported bug: `mdev purge` from `$HOME` with a
@@ -1250,7 +633,7 @@ mod tests {
                 Marker::file("projects/other-app/go.mod"),
             ],
         );
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         let paths = roots(&got, tmp.path());
         assert_eq!(
             paths,
@@ -1292,7 +675,7 @@ mod tests {
             "legacy behavior incorrectly reports only the container root"
         );
 
-        let fixed = AppDetector::new().discover_projects(tmp.path());
+        let fixed = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         let fixed_paths = roots(&fixed, tmp.path());
         assert_ne!(
             fixed_paths, legacy_paths,
@@ -1314,7 +697,7 @@ mod tests {
                 Marker::file("projects/other-app/go.mod"),
             ],
         );
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         assert_eq!(
             roots(&got, tmp.path()),
             vec![
@@ -1334,7 +717,7 @@ mod tests {
                 Marker::file("projects/foo/Cargo.toml"),
             ],
         );
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         assert_eq!(roots(&got, tmp.path()), vec!["projects/foo".to_string()]);
     }
 
@@ -1351,7 +734,7 @@ mod tests {
                 Marker::file("crates/core/Cargo.toml"),
             ],
         );
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         assert_eq!(
             roots(&got, tmp.path()),
             vec!["".to_string(), "crates/core".to_string()]
@@ -1363,9 +746,9 @@ mod tests {
     fn discover_scan_root_kept_when_no_children() {
         let tmp = TempDir::new().unwrap();
         seed(&tmp, &[Marker::file("Gemfile")]);
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         assert_eq!(roots(&got, tmp.path()), vec!["".to_string()]);
-        assert_eq!(got[0].0.project_type, ProjectType::Ruby { rails: false });
+        assert_eq!(got[0].0, ProjectType::Ruby { rails: false });
     }
 
     // Strong project at scan root does not descend into its own internals.
@@ -1379,9 +762,9 @@ mod tests {
                 Marker::file("android/app/build.gradle.kts"),
             ],
         );
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         assert_eq!(roots(&got, tmp.path()), vec!["".to_string()]);
-        assert_eq!(got[0].0.project_type, ProjectType::Flutter);
+        assert_eq!(got[0].0, ProjectType::Flutter);
     }
 
     #[test]
@@ -1395,7 +778,7 @@ mod tests {
                 Marker::file("projects/real/Cargo.toml"),
             ],
         );
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         assert_eq!(roots(&got, tmp.path()), vec!["projects/real".to_string()]);
     }
 
@@ -1411,30 +794,7 @@ mod tests {
                 Marker::file("real/Cargo.toml"),
             ],
         );
-        let got = AppDetector::new().discover_projects(tmp.path());
+        let got = AppDetector::new().discover_projects_with(tmp.path(), &mut |_| {});
         assert_eq!(roots(&got, tmp.path()), vec!["real".to_string()]);
-    }
-
-    // `build` output dirs must be skipped so stale compiled caches never win.
-    #[test]
-    fn android_id_skips_build_output_dirs() {
-        let tmp = TempDir::new().unwrap();
-        seed(
-            &tmp,
-            &[
-                Marker::file_with(
-                    "app/build.gradle.kts",
-                    "android {\n    namespace = \"com.example.real\"\n}\n",
-                ),
-                Marker::file_with(
-                    "app/build/generated/Stale.kt",
-                    "val APPLICATION_ID = \"com.example.stale\"\n",
-                ),
-            ],
-        );
-        assert_eq!(
-            detect_android_id(tmp.path()),
-            Some("com.example.real".to_string())
-        );
     }
 }
